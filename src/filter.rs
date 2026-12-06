@@ -99,21 +99,25 @@ fn jst_day(secs: u64) -> u64 {
 // 期限超過（残り 0 日）も同じ表示にする。切り上げでは残り 1 日になる投稿でも、
 // 今日中に消えるものは翌朝には取得範囲外になってしまうため、秒単位の残りでは
 // なく暦日で判定するのが最終通知として正確になる。
-fn remaining_mark(message: &Message, now_secs: u64, retention_days: u64) -> String {
-    let Some(days) = remaining_days(message, now_secs, retention_days) else {
-        return String::new();
-    };
+fn display_remaining_days(message: &Message, now_secs: u64, retention_days: u64) -> Option<u64> {
+    let days = remaining_days(message, now_secs, retention_days)?;
     if days == 0 {
-        return "（今日まで）".to_string();
+        return Some(0);
     }
-    let Some(posted_secs) = parse_ts_secs(&message.ts) else {
-        return String::new();
-    };
+    let posted_secs = parse_ts_secs(&message.ts)?;
     let expiry_secs = posted_secs.saturating_add(retention_days * SECONDS_PER_DAY);
     if jst_day(expiry_secs) == jst_day(now_secs) {
-        "（今日まで）".to_string()
+        Some(0)
     } else {
-        format!("（{days}日）")
+        Some(days)
+    }
+}
+
+fn remaining_mark(message: &Message, now_secs: u64, retention_days: u64) -> String {
+    match display_remaining_days(message, now_secs, retention_days) {
+        None => String::new(),
+        Some(0) => "（今日まで）".to_string(),
+        Some(days) => format!("（{days}日）"),
     }
 }
 
@@ -149,7 +153,13 @@ pub fn format_thread_replies(
     link: impl Fn(&Message) -> String,
 ) -> Vec<String> {
     let mut tasks = tasks.to_vec();
-    tasks.sort_by_key(|m| std::cmp::Reverse(effective_priority(m, now_secs, retention_days)));
+    // 同じ実効優先度の中では、表示上の残り日数が少ない順（今日までが先頭）に並べる。
+    tasks.sort_by_key(|m| {
+        (
+            std::cmp::Reverse(effective_priority(m, now_secs, retention_days)),
+            display_remaining_days(m, now_secs, retention_days).unwrap_or(u64::MAX),
+        )
+    });
     let lines: Vec<String> = tasks
         .iter()
         .map(|task| {
@@ -597,6 +607,57 @@ mod tests {
         let tasks = unfinished_tasks(&messages, "done");
         let replies = format_thread_replies(&tasks, 1_700_092_800, 90, |_| "https://x".to_string());
         assert_eq!(replies, vec![":fire: <https://x|buy milk>（1日）"]);
+    }
+
+    #[test]
+    fn sorts_by_remaining_days_ascending_within_same_priority() {
+        // now: 2023-11-16 09:00 JST = 1700092800, retention = 90 days
+        let now = 1_700_092_800;
+        let day = SECONDS_PER_DAY;
+        // いずれも手動優先度 :three: を付ける（自動優先度 3 以下なので実効優先度は 3 で揃う）。
+        let ts_80d = (now - 10 * day).to_string(); // 残り 80 日
+        let ts_60d = (now - 30 * day).to_string(); // 残り 60 日
+        let ts_70d = (now - 20 * day).to_string(); // 残り 70 日
+        let messages = vec![
+            with_reactions(&ts_80d, &["three"]),
+            with_reactions(&ts_60d, &["three"]),
+            with_reactions(&ts_70d, &["three"]),
+            // 優先度 4 は残り日数が多くても先頭に来る。
+            with_reactions(&(now - 5 * day).to_string(), &["four"]),
+        ];
+        let tasks = unfinished_tasks(&messages, "done");
+        let replies = format_thread_replies(&tasks, now, 90, |m| format!("https://x/p{}", m.ts));
+        let expected = [
+            format!(
+                ":four: <https://x/p{}|t{}>（85日）",
+                now - 5 * day,
+                now - 5 * day
+            ),
+            format!(":three: <https://x/p{ts_60d}|t{ts_60d}>（60日）"),
+            format!(":three: <https://x/p{ts_70d}|t{ts_70d}>（70日）"),
+            format!(":three: <https://x/p{ts_80d}|t{ts_80d}>（80日）"),
+        ]
+        .join("\n");
+        assert_eq!(replies, vec![expected]);
+    }
+
+    #[test]
+    fn puts_due_today_before_one_day_left_within_same_priority() {
+        // now: 2023-11-16 09:00 JST = 1700092800
+        let now = 1_700_092_800;
+        // 翌日 08:00 JST 期限（1日）を先に、同日 18:00 JST 期限（今日まで）を後に並べる。
+        let messages = vec![
+            msg(r#"{"ts": "1692399600.000100", "text": "one day left"}"#),
+            msg(r#"{"ts": "1692349200.000100", "text": "due today"}"#),
+        ];
+        let tasks = unfinished_tasks(&messages, "done");
+        let replies = format_thread_replies(&tasks, now, 90, |_| "https://x".to_string());
+        assert_eq!(
+            replies,
+            vec![
+                ":fire: <https://x|due today>（今日まで）\n:fire: <https://x|one day left>（1日）"
+            ]
+        );
     }
 
     #[test]
