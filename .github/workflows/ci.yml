@@ -10,23 +10,44 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  docs_gate:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/docs-gate.yml
   rust:
+    needs: docs_gate
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        if: needs.docs_gate.outputs.docs_only != 'true'
       - uses: dtolnay/rust-toolchain@stable
+        if: needs.docs_gate.outputs.docs_only != 'true'
         with:
           targets: wasm32-unknown-unknown
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        if: needs.docs_gate.outputs.docs_only != 'true'
       - run: python3 -m unittest discover -s scripts -p "test_*.py"
+        if: needs.docs_gate.outputs.docs_only != 'true'
       - run: python3 scripts/check_deploy.py wrangler.toml.example
+        if: needs.docs_gate.outputs.docs_only != 'true'
       - run: cargo test
+        if: needs.docs_gate.outputs.docs_only != 'true'
       - run: cargo clippy --target wasm32-unknown-unknown -- -D warnings
+        if: needs.docs_gate.outputs.docs_only != 'true'
+      - name: Skip checks for documentation changes
+        if: needs.docs_gate.outputs.docs_only == 'true'
+        run: echo "Only allowlisted documentation changed."
 
   deploy:
-    needs: rust
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [docs_gate, rust]
+    if: >-
+      ${{ !cancelled()
+        && needs.rust.result == 'success'
+        && github.event_name == 'push'
+        && github.ref == 'refs/heads/main'
+        && needs.docs_gate.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     concurrency: deploy
     steps:
